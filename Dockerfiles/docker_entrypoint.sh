@@ -5,13 +5,91 @@ if [ -z "$MYDOMAINCF" ] && [ -n "$MYDOMAIN_CF" ]; then
     MYDOMAINCF="$MYDOMAIN_CF"
 fi
 
-# 启动 Caddy 的统一入口：若设置了出站代理 MYPROXY，则注入 ALL_PROXY 供 trojan env_proxy 使用
+# 启动 Caddy 的统一入口：仅在自带 Caddyfile 且包含 env_proxy 时注入 ALL_PROXY；
+# 自动生成配置已改用原生 socks_proxy/http_proxy，不污染 Caddy 自身 ACME/CF 请求。
 run_caddy() {
-    if [ -n "$MYPROXY" ]; then
-        echo "Info: Starting Caddy with outbound proxy: $MYPROXY"
+    if [ -n "$MYPROXY" ] && [ -s /etc/caddy/Caddyfile ] && grep -q 'env_proxy' /etc/caddy/Caddyfile; then
+        echo "Info: Starting Caddy with ALL_PROXY for user-provided env_proxy: $MYPROXY"
         exec env ALL_PROXY="$MYPROXY" caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
     fi
     exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile
+}
+
+# 将代理 URL/host:port 转为 Caddyfile trojan 模块原生指令（socks_proxy / http_proxy / no_proxy）
+format_proxy_directive() {
+    raw="$1"
+    if [ -z "$raw" ]; then
+        printf '%s' "no_proxy"
+        return 0
+    fi
+    ptype="socks_proxy"
+    case "$raw" in
+        http://*)
+            ptype="http_proxy"
+            raw="${raw#http://}"
+            ;;
+        socks5://*)
+            raw="${raw#socks5://}"
+            ;;
+        socks://*)
+            raw="${raw#socks://}"
+            ;;
+    esac
+    case "$raw" in
+        *@*)
+            creds="${raw%%@*}"
+            hostport="${raw#*@}"
+            case "$creds" in
+                *:*)
+                    user="${creds%%:*}"
+                    pass="${creds#*:}"
+                    printf '%s %s %s %s' "$ptype" "$hostport" "$user" "$pass"
+                    ;;
+                *)
+                    printf '%s %s' "$ptype" "$hostport"
+                    ;;
+            esac
+            ;;
+        *)
+            printf '%s %s' "$ptype" "$raw"
+            ;;
+    esac
+}
+
+# 生成站点 tls 配置块（默认允许 TLS 1.2 + 1.3；LEGACY_TLS12_ONLY=true 时回退旧版 TLS 1.2）
+write_tls_block() {
+    is_direct="$1"
+    if [ -n "$MYEMAIL" ]; then
+        echo "    tls $MYEMAIL {" >>/etc/caddy/Caddyfile
+    else
+        echo "    tls {" >>/etc/caddy/Caddyfile
+    fi
+    if [ "$is_direct" = "1" ] && [ "${LEGACY_TLS12_ONLY:-false}" = "true" ]; then
+        cat <<EOF >>/etc/caddy/Caddyfile
+        protocols tls1.2 tls1.2
+        ciphers TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
+    }
+EOF
+    else
+        cat <<EOF >>/etc/caddy/Caddyfile
+        protocols tls1.2 tls1.3
+    }
+EOF
+    fi
+}
+
+# 生成站点 trojan 处理块（支持可选 HTTP/2+3 connect_method 与具名代理 proxy_name）
+write_trojan_site_block() {
+    pname="${1:-}"
+    echo "    trojan {" >>/etc/caddy/Caddyfile
+    echo "        websocket" >>/etc/caddy/Caddyfile
+    if [ "${TROJAN_CONNECT_METHOD:-false}" = "true" ]; then
+        echo "        connect_method" >>/etc/caddy/Caddyfile
+    fi
+    if [ -n "$pname" ]; then
+        echo "        proxy_name $pname" >>/etc/caddy/Caddyfile
+    fi
+    echo "    }" >>/etc/caddy/Caddyfile
 }
 
 # 间接变量读取：POSIX/busybox ash 没有 bash 的 ${!name}，用 eval 代替。
@@ -96,10 +174,16 @@ if [ -n "$NUMBERED_PROFILES" ]; then
     echo "Info: Detected numbered entry profiles:$NUMBERED_PROFILES"
 fi
 
-# 2. 动态设置前置代理模式（写入自动生成的 Caddyfile）
-TROJAN_PROXY_MODE="no_proxy"
-if [ -n "$MYPROXY" ]; then
-    TROJAN_PROXY_MODE="env_proxy"
+# 2. 动态设置前置代理模式（写入自动生成的 Caddyfile，原生 socks_proxy/http_proxy 不依赖 ALL_PROXY）
+TROJAN_PROXY_MODE=$(format_proxy_directive "$MYPROXY")
+if [ "$TROJAN_PROXY_MODE" != "no_proxy" ]; then
+    echo "Info: Outbound proxy configured via native directive: $TROJAN_PROXY_MODE"
+fi
+
+USERS_LINE="$MYPASSWD"
+if [ -n "${MYPASSWD_EXTRA:-}" ]; then
+    EXTRA_USERS=$(printf '%s' "$MYPASSWD_EXTRA" | tr ',' ' ')
+    USERS_LINE="$MYPASSWD $EXTRA_USERS"
 fi
 
 # 2.5 可选：ACME DNS-01 验证（Cloudflare）
@@ -154,7 +238,7 @@ cat <<EOF >/etc/caddy/Caddyfile
     trojan {
         caddy
         $TROJAN_PROXY_MODE
-        users $MYPASSWD
+        users $USERS_LINE
 EOF
 
 # 每个编号 profile 在这里注册一个具名代理（named_proxy），下面第 4.5 步生成的
@@ -162,15 +246,8 @@ EOF
 # 天然就能各自转发到不同的出口，不需要多起几个 Caddy 容器。
 for NN in $NUMBERED_PROFILES; do
     proxy_target=$(get_var "MYPROXY_$NN")
-    # 允许直接照抄 MYPROXY 那种 socks5://host:port 写法，这里统一去掉 scheme 前缀，
-    # 因为 named_proxy 的 socks_proxy 类型只认 host:port（跟顶层 ALL_PROXY 的语义不同）。
-    proxy_target=${proxy_target#socks5://}
-    proxy_target=${proxy_target#socks://}
-    if [ -n "$proxy_target" ]; then
-        echo "        named_proxy $NN socks_proxy $proxy_target" >>/etc/caddy/Caddyfile
-    else
-        echo "        named_proxy $NN no_proxy" >>/etc/caddy/Caddyfile
-    fi
+    proxy_directive=$(format_proxy_directive "$proxy_target")
+    echo "        named_proxy $NN $proxy_directive" >>/etc/caddy/Caddyfile
 done
 
 cat <<EOF >>/etc/caddy/Caddyfile
@@ -191,31 +268,14 @@ cat <<EOF >>/etc/caddy/Caddyfile
 :443, $MYDOMAIN {
 EOF
 
-# 判断是否配置了证书邮箱
-if [ -n "$MYEMAIL" ]; then
-    cat <<EOF >>/etc/caddy/Caddyfile
-    tls $MYEMAIL {
-        protocols tls1.2 tls1.2
-        ciphers TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-    }
-EOF
-else
-    cat <<EOF >>/etc/caddy/Caddyfile
-    tls {
-        protocols tls1.2 tls1.2
-        ciphers TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-    }
-EOF
-fi
+write_tls_block 1
 
 cat <<EOF >>/etc/caddy/Caddyfile
     log {
         level ERROR
     }
-    trojan {
-        websocket
-    }
 EOF
+write_trojan_site_block
 
 # 判断是否启用了 CDN 伪装站模式 (双域名分离)
 if [ -n "$MYDOMAINCF" ]; then
@@ -233,27 +293,15 @@ EOF
     cat <<EOF >>/etc/caddy/Caddyfile
 $MYDOMAINCF {
 EOF
-    if [ -n "$MYEMAIL" ]; then
-        cat <<EOF >>/etc/caddy/Caddyfile
-    tls $MYEMAIL {
-        protocols tls1.2 tls1.3
-    }
-EOF
-    else
-        cat <<EOF >>/etc/caddy/Caddyfile
-    tls {
-        protocols tls1.2 tls1.3
-    }
-EOF
-    fi
+    write_tls_block 0
 
     cat <<EOF >>/etc/caddy/Caddyfile
     log {
         level ERROR
     }
-    trojan {
-        websocket
-    }
+EOF
+    write_trojan_site_block
+    cat <<EOF >>/etc/caddy/Caddyfile
     file_server {
         root /www/web
     }
@@ -287,31 +335,14 @@ for NN in $NUMBERED_PROFILES; do
         cat <<EOF >>/etc/caddy/Caddyfile
 $d {
 EOF
-        if [ -n "$MYEMAIL" ]; then
-            cat <<EOF >>/etc/caddy/Caddyfile
-    tls $MYEMAIL {
-        protocols tls1.2 tls1.2
-        ciphers TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-    }
-EOF
-        else
-            cat <<EOF >>/etc/caddy/Caddyfile
-    tls {
-        protocols tls1.2 tls1.2
-        ciphers TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256
-    }
-EOF
-        fi
+        write_tls_block 1
 
         cat <<EOF >>/etc/caddy/Caddyfile
     log {
         level ERROR
     }
-    trojan {
-        websocket
-        proxy_name $NN
-    }
 EOF
+        write_trojan_site_block "$NN"
 
         # 防探测姿态跟这个 NN 有没有自己的 CDN 伪装站companion（$dcf）无关，看整个
         # 部署有没有在用 CDN 伪装站模式（$MYDOMAINCF，全局那一个）——多域名场景下
@@ -347,28 +378,15 @@ EOF
         cat <<EOF >>/etc/caddy/Caddyfile
 $dcf {
 EOF
-        if [ -n "$MYEMAIL" ]; then
-            cat <<EOF >>/etc/caddy/Caddyfile
-    tls $MYEMAIL {
-        protocols tls1.2 tls1.3
-    }
-EOF
-        else
-            cat <<EOF >>/etc/caddy/Caddyfile
-    tls {
-        protocols tls1.2 tls1.3
-    }
-EOF
-        fi
+        write_tls_block 0
 
         cat <<EOF >>/etc/caddy/Caddyfile
     log {
         level ERROR
     }
-    trojan {
-        websocket
-        proxy_name $NN
-    }
+EOF
+        write_trojan_site_block "$NN"
+        cat <<EOF >>/etc/caddy/Caddyfile
     file_server {
         root /www/web
     }

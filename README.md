@@ -193,3 +193,10 @@ docker run --env MYPASSWD=MY_PASSWORD --env MYDOMAIN=direct.example.com \
   --env MYDOMAINCF=cdn.example.com --env CF_DNS_API_TOKEN=xxxx \
   -itd --name caddy-trojan --restart always -p 80:80 -p 443:443 caddy-trojan
 ```
+
+## Outbound proxy, TLS 1.3, multi-password & HTTP/2 CONNECT (Besson1412 fork)
+
+- **Native outbound proxy (`MYPROXY`)**: Generated Caddyfiles now configure `socks_proxy` / `http_proxy` directly inside the `trojan` block instead of exporting `ALL_PROXY`, so Caddy's own ACME / Cloudflare DNS-01 requests are not routed through the outbound proxy.
+- **TLS 1.3 on direct entries**: Direct-connect blocks now allow `protocols tls1.2 tls1.3` by default (matching CDN blocks); set `LEGACY_TLS12_ONLY=true` to revert to TLS 1.2-only with ChaCha20 ciphers.
+- **Zero-downtime password rotation (`MYPASSWD_EXTRA`)**: Optional comma- or space-separated extra passwords appended to `users` alongside `MYPASSWD`.
+- **Optional HTTP/2+3 CONNECT (`TROJAN_CONNECT_METHOD=true`)**: Enables `connect_method` alongside `websocket` in each site block.

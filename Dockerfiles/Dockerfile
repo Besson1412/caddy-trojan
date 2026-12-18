@@ -1,4 +1,4 @@
-FROM caddy:latest
+FROM caddy:2.11-alpine
 
 ENV MYPASSWD=123456 \
     MYDOMAIN=1.1.1.1.nip.io \

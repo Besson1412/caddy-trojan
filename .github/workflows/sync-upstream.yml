@@ -32,7 +32,7 @@ jobs:
           
           # 尝试合并上游 main 分支
           echo "Attempting to merge upstream/main..."
-          if git merge upstream/main -m "chore: merge upstream changes" --allow-unrelated-histories; then
+          if git merge upstream/main -m "chore: merge upstream changes"; then
             echo "Merge successful. Pushing to origin..."
             git push origin main
           else
